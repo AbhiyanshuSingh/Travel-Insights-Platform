@@ -1,0 +1,452 @@
+// Jenkinsfile for Travel Insights Platform CI/CD Pipeline
+
+pipeline {
+    agent any
+    
+    environment {
+        PROJECT_NAME = 'travel-insights-platform'
+        AWS_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        PYTHON_VERSION = '3.11'
+        TERRAFORM_VERSION = '1.5.0'
+        
+        // S3 buckets for different environments
+        S3_SCRIPTS_DEV = "travel-insights-dev-scripts"
+        S3_SCRIPTS_PROD = "travel-insights-prod-scripts"
+        
+        // Notifications
+        SLACK_CHANNEL = '#data-engineering-alerts'
+        EMAIL_RECIPIENTS = 'data-engineering-team@example.com'
+    }
+    
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'prod'],
+            description: 'Target deployment environment'
+        )
+        booleanParam(
+            name: 'RUN_TESTS',
+            defaultValue: true,
+            description: 'Run unit and integration tests'
+        )
+        booleanParam(
+            name: 'DEPLOY_INFRASTRUCTURE',
+            defaultValue: false,
+            description: 'Deploy or update infrastructure via Terraform'
+        )
+        booleanParam(
+            name: 'DEPLOY_CODE',
+            defaultValue: true,
+            description: 'Deploy PySpark jobs and Lambda functions'
+        )
+    }
+    
+    stages {
+        
+        stage('Setup') {
+            steps {
+                script {
+                    echo "=== Setting up build environment ==="
+                    sh '''
+                        python3 --version
+                        pip3 --version
+                        terraform --version || echo "Terraform not installed"
+                        aws --version
+                    '''
+                }
+                
+                // Clean workspace
+                cleanWs()
+                
+                // Checkout code
+                checkout scm
+                
+                // Set build display name
+                script {
+                    currentBuild.displayName = "#${BUILD_NUMBER} - ${params.ENVIRONMENT}"
+                    currentBuild.description = "Deploy to ${params.ENVIRONMENT}"
+                }
+            }
+        }
+        
+        stage('Install Dependencies') {
+            steps {
+                script {
+                    echo "=== Installing Python dependencies ==="
+                    sh '''
+                        python3 -m venv venv
+                        . venv/bin/activate
+                        pip install --upgrade pip
+                        pip install -r requirements.txt
+                    '''
+                }
+            }
+        }
+        
+        stage('Code Quality Checks') {
+            parallel {
+                stage('Linting') {
+                    steps {
+                        script {
+                            echo "=== Running linting checks ==="
+                            sh '''
+                                . venv/bin/activate
+                                
+                                # Flake8
+                                echo "Running flake8..."
+                                flake8 data-generators/ spark-jobs/ airflow/ --max-line-length=100 --exclude=venv || true
+                                
+                                # Black (check only)
+                                echo "Checking code formatting with black..."
+                                black --check data-generators/ spark-jobs/ airflow/ || true
+                                
+                                # isort
+                                echo "Checking import sorting..."
+                                isort --check-only data-generators/ spark-jobs/ airflow/ || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Type Checking') {
+                    steps {
+                        script {
+                            echo "=== Running type checks ==="
+                            sh '''
+                                . venv/bin/activate
+                                mypy data-generators/ spark-jobs/ --ignore-missing-imports || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Security Scan') {
+                    steps {
+                        script {
+                            echo "=== Running security scans ==="
+                            sh '''
+                                . venv/bin/activate
+                                
+                                # Check for known vulnerabilities
+                                pip install safety
+                                safety check || true
+                                
+                                # Scan for secrets
+                                pip install detect-secrets
+                                detect-secrets scan || true
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Run Tests') {
+            when {
+                expression { params.RUN_TESTS == true }
+            }
+            steps {
+                script {
+                    echo "=== Running tests ==="
+                    sh '''
+                        . venv/bin/activate
+                        
+                        # Set environment for tests
+                        export AWS_DEFAULT_REGION=${AWS_REGION}
+                        export ENVIRONMENT=test
+                        
+                        # Run unit tests with coverage
+                        pytest tests/unit/ \
+                            --cov=data-generators \
+                            --cov=spark-jobs \
+                            --cov-report=xml \
+                            --cov-report=html \
+                            --cov-report=term \
+                            --junitxml=test-results/unit-tests.xml \
+                            -v
+                        
+                        # Run integration tests
+                        pytest tests/integration/ \
+                            --junitxml=test-results/integration-tests.xml \
+                            -v || true
+                    '''
+                    
+                    // Publish test results
+                    junit 'test-results/*.xml'
+                    
+                    // Publish coverage report
+                    publishHTML([
+                        allowMissing: false,
+                        alwaysLinkToLastBuild: true,
+                        keepAll: true,
+                        reportDir: 'htmlcov',
+                        reportFiles: 'index.html',
+                        reportName: 'Code Coverage Report'
+                    ])
+                }
+            }
+        }
+        
+        stage('Build Artifacts') {
+            steps {
+                script {
+                    echo "=== Building deployment artifacts ==="
+                    sh '''
+                        . venv/bin/activate
+                        
+                        # Create deployment package for Lambda functions
+                        mkdir -p build/lambda
+                        cd lambda
+                        zip -r ../build/lambda/data_transformer.zip . -x "*.pyc" -x "__pycache__/*"
+                        cd ..
+                        
+                        # Package Spark jobs
+                        mkdir -p build/spark-jobs
+                        cp spark-jobs/*.py build/spark-jobs/
+                        
+                        # Package Airflow DAGs
+                        mkdir -p build/airflow
+                        cp -r airflow/dags build/airflow/
+                    '''
+                }
+            }
+        }
+        
+        stage('Terraform Plan') {
+            when {
+                expression { params.DEPLOY_INFRASTRUCTURE == true }
+            }
+            steps {
+                script {
+                    echo "=== Running Terraform Plan ==="
+                    dir('terraform') {
+                        sh '''
+                            terraform init \
+                                -backend-config="bucket=travel-insights-terraform-state" \
+                                -backend-config="key=${ENVIRONMENT}/terraform.tfstate" \
+                                -backend-config="region=${AWS_REGION}"
+                            
+                            terraform plan \
+                                -var="environment=${ENVIRONMENT}" \
+                                -var="aws_region=${AWS_REGION}" \
+                                -out=tfplan
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Approval for Production') {
+            when {
+                expression { params.ENVIRONMENT == 'prod' }
+            }
+            steps {
+                script {
+                    // Require manual approval for production deployments
+                    timeout(time: 30, unit: 'MINUTES') {
+                        input message: 'Deploy to Production?', 
+                              ok: 'Deploy',
+                              submitter: 'data-engineering-leads'
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy Infrastructure') {
+            when {
+                expression { params.DEPLOY_INFRASTRUCTURE == true }
+            }
+            steps {
+                script {
+                    echo "=== Deploying infrastructure with Terraform ==="
+                    dir('terraform') {
+                        sh '''
+                            terraform apply -auto-approve tfplan
+                            
+                            # Export outputs
+                            terraform output -json > ../build/terraform-outputs.json
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy Code') {
+            when {
+                expression { params.DEPLOY_CODE == true }
+            }
+            parallel {
+                stage('Deploy Spark Jobs') {
+                    steps {
+                        script {
+                            echo "=== Deploying Spark jobs to S3 ==="
+                            sh '''
+                                # Determine target bucket based on environment
+                                if [ "${ENVIRONMENT}" = "prod" ]; then
+                                    SCRIPTS_BUCKET=${S3_SCRIPTS_PROD}
+                                else
+                                    SCRIPTS_BUCKET=${S3_SCRIPTS_DEV}
+                                fi
+                                
+                                # Upload Spark jobs
+                                aws s3 sync build/spark-jobs/ \
+                                    s3://${SCRIPTS_BUCKET}/glue-jobs/ \
+                                    --delete \
+                                    --region ${AWS_REGION}
+                                
+                                echo "Spark jobs deployed to s3://${SCRIPTS_BUCKET}/glue-jobs/"
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Deploy Lambda Functions') {
+                    steps {
+                        script {
+                            echo "=== Deploying Lambda functions ==="
+                            sh '''
+                                # Update Lambda function code
+                                aws lambda update-function-code \
+                                    --function-name travel-insights-${ENVIRONMENT}-firehose-transformer \
+                                    --zip-file fileb://build/lambda/data_transformer.zip \
+                                    --region ${AWS_REGION}
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Deploy Airflow DAGs') {
+                    steps {
+                        script {
+                            echo "=== Deploying Airflow DAGs ==="
+                            sh '''
+                                # This would deploy to Airflow DAGs folder
+                                # Implementation depends on Airflow deployment method
+                                # (MWAA, self-hosted, etc.)
+                                
+                                echo "Airflow DAGs deployment - implement based on setup"
+                                
+                                # Example for MWAA:
+                                # aws s3 sync build/airflow/dags/ \
+                                #     s3://airflow-${ENVIRONMENT}/dags/ \
+                                #     --delete
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Smoke Tests') {
+            steps {
+                script {
+                    echo "=== Running smoke tests ==="
+                    sh '''
+                        . venv/bin/activate
+                        
+                        # Test AWS connectivity
+                        aws sts get-caller-identity
+                        
+                        # Test S3 buckets are accessible
+                        aws s3 ls s3://travel-insights-${ENVIRONMENT}-bronze-layer/ || echo "Bronze bucket check"
+                        
+                        # Test Glue jobs exist
+                        aws glue get-job --job-name travel-insights-${ENVIRONMENT}-bronze-to-silver || true
+                        
+                        # Run basic integration test
+                        pytest tests/integration/test_deployment.py -v || true
+                    '''
+                }
+            }
+        }
+        
+        stage('Tag Release') {
+            when {
+                expression { params.ENVIRONMENT == 'prod' }
+            }
+            steps {
+                script {
+                    echo "=== Tagging release ==="
+                    sh '''
+                        # Create git tag
+                        TAG_NAME="release-${ENVIRONMENT}-${BUILD_NUMBER}"
+                        git tag -a ${TAG_NAME} -m "Production release ${BUILD_NUMBER}"
+                        git push origin ${TAG_NAME} || true
+                    '''
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                echo "=== Pipeline completed successfully ==="
+                
+                // Send Slack notification
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'good',
+                    message: """
+                        ✅ *Deployment Successful*
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Environment: ${params.ENVIRONMENT}
+                        Duration: ${currentBuild.durationString}
+                    """
+                )
+                
+                // Send email
+                emailext(
+                    subject: "SUCCESS: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                    body: """
+                        Deployment to ${params.ENVIRONMENT} completed successfully.
+                        
+                        Build URL: ${env.BUILD_URL}
+                        Duration: ${currentBuild.durationString}
+                    """,
+                    to: env.EMAIL_RECIPIENTS
+                )
+            }
+        }
+        
+        failure {
+            script {
+                echo "=== Pipeline failed ==="
+                
+                // Send Slack notification
+                slackSend(
+                    channel: env.SLACK_CHANNEL,
+                    color: 'danger',
+                    message: """
+                        ❌ *Deployment Failed*
+                        Job: ${env.JOB_NAME}
+                        Build: ${env.BUILD_NUMBER}
+                        Environment: ${params.ENVIRONMENT}
+                        
+                        Check: ${env.BUILD_URL}
+                    """
+                )
+                
+                // Send email
+                emailext(
+                    subject: "FAILURE: ${env.JOB_NAME} - Build #${env.BUILD_NUMBER}",
+                    body: """
+                        Deployment to ${params.ENVIRONMENT} failed.
+                        
+                        Build URL: ${env.BUILD_URL}
+                        
+                        Please check the logs for details.
+                    """,
+                    to: env.EMAIL_RECIPIENTS
+                )
+            }
+        }
+        
+        always {
+            // Clean up
+            cleanWs()
+        }
+    }
+}

@@ -1,0 +1,72 @@
+# Core Data Engineering
+pyspark==3.4.1
+py4j==0.10.9.7
+
+# AWS SDK
+boto3==1.28.85
+botocore==1.31.85
+awscli==1.29.85
+
+# Airflow
+apache-airflow==2.7.3
+apache-airflow-providers-amazon==8.11.0
+apache-airflow-providers-apache-spark==4.3.1
+
+# Data Quality
+great-expectations==0.18.5
+pydantic==2.5.0
+
+# Data Serialization
+avro-python3==1.10.2
+protobuf==4.25.1
+fastavro==1.9.0
+
+# Database Connectors
+psycopg2-binary==2.9.9
+pymongo==4.6.0
+sqlalchemy==2.0.23
+
+# Testing
+pytest==7.4.3
+pytest-cov==4.1.0
+pytest-mock==3.12.0
+moto[all]==4.2.9
+freezegun==1.4.0
+
+# Code Quality
+black==23.12.1
+flake8==6.1.0
+pylint==3.0.3
+mypy==1.7.1
+isort==5.13.2
+
+# Utilities
+python-dotenv==1.0.0
+pyyaml==6.0.1
+requests==2.31.0
+faker==20.1.0
+pandas==2.1.4
+numpy==1.26.2
+pyarrow==14.0.1
+
+# Logging and Monitoring
+structlog==23.2.0
+python-json-logger==2.0.7
+
+# CLI
+click==8.1.7
+rich==13.7.0
+
+# Jupyter (for notebooks)
+jupyter==1.0.0
+ipython==8.18.1
+notebook==7.0.6
+
+# Terraform Python SDK (optional)
+python-terraform==0.10.1
+
+# Additional AWS tools
+aws-sam-cli==1.105.0
+
+# Development
+pre-commit==3.6.0
